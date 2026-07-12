@@ -1,29 +1,20 @@
-from __future__ import absolute_import
 from collections import namedtuple
 
-from dlgo.gotypes import Player, Point
 
-class GameResult(namedtuple('GameResult', 'b w komi')):
-    @property
-    def winner(self):
-        if self.b > self.w + self.komi:
-            return Player.black
-        return Player.white
-
-    @property
-    def winning_margin(self):
-        w = self.w + self.komi
-        return abs(self.b - w)
+class RoundResult(namedtuple("RoundResult", "challenger succeeded bid")):
+    """Outcome of a single finished round of Skull."""
 
     def __str__(self):
-        w = self.w + self.komi
-        if self.b > w:
-            return 'B+%.1f' % (self.b - w,)
-        return 'W+%.1f' % (w - self.b,)
+        outcome = "won" if self.succeeded else "lost"
+        return "%s %s the challenge (bid %d)" % (self.challenger, outcome, self.bid)
 
-def compute_game_result(game_state):
-    territory = evaluate_territory(game_state.board)
-    return GameResult(
-        territory.num_black_territory + territory.num_black_stones,
-        territory.num_white_territory + territory.num_white_stones,
-        komi=7.5)
+
+def compute_round_result(game_state):
+    """Summarise a finished round; returns None if it is not over yet."""
+    if not game_state.is_over():
+        return None
+    return RoundResult(
+        challenger=game_state.challenger(),
+        succeeded=game_state.challenge_succeeded(),
+        bid=game_state.board.top_bet[1],
+    )

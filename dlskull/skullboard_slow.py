@@ -1,4 +1,3 @@
-import numpy as np
 import copy
 from dlskull.skulltypes import GamePhase
 from dlskull.skulltypes import Card
@@ -70,7 +69,7 @@ class Board():
     def __init__(self, players):
         self._table = Chart(table=True,players=players)
         self._hands = Chart(table=False,players=players)
-        self.players_bet = set()
+        self.passed = set()  # players who have dropped out of the current bidding
         self.phase = GamePhase.placing
         self._bets = {}
         self.chosen_cards = 0
@@ -92,24 +91,23 @@ class Board():
     def place_bet(self, player, bet):
         if self.phase == GamePhase.choice:
             return
-        assert bet > self.top_bet[1] or bet == -1 #exceed max bet or pass
-        assert not player in self.players_bet
-        self.players_bet.add(player)
-
         self.phase = GamePhase.betting
-        self._bets[player] = bet
-        if bet > self.top_bet[1]:
+        if bet == -1:  # pass: drop out of bidding for the rest of this round
+            self.passed.add(player)
+        else:  # open or raise: must exceed the current highest bid
+            assert bet > self.top_bet[1]
             self.top_bet = (player, bet)
-        #the maximum value has been bet
-        if bet >= self._table.get_total_cards():
-            self.phase = self.phase.next
-        #everyone has now bet
-        elif len(self.players_bet) == self._table.get_num_players():
-            self.phase = self.phase.next
+            self._bets[player] = bet
+        # Bidding ends when the maximum possible bid is reached (unbeatable) or
+        # everyone else has passed, leaving a single contender as the challenger.
+        contenders = self._table.get_num_players() - len(self.passed)
+        if self.top_bet[1] >= self._table.get_total_cards() or contenders == 1:
+            self.phase = self.phase.next  # -> choice
         
     def choose_card(self, start_player, dest_player):
+        # The challenger may flip their own stack as well as opponents'; a bid
+        # can legally cover every placed card, so self-flips must be allowed.
         assert self._table.get_player_cards(dest_player) > 0
-        assert start_player != dest_player
         card = self._table.remove(dest_player)
         self.chosen_cards += 1
         self.last_chosen = card
@@ -117,7 +115,8 @@ class Board():
 
     def all_cards_chosen(self):
         assert self.phase == GamePhase.choice
-        return self.chosen_cards == self.top_bet
+        # top_bet is a (player, amount) tuple; compare against the amount.
+        return self.chosen_cards == self.top_bet[1]
 
 
     def has_card(self, player, card):
@@ -186,25 +185,48 @@ class GameState():
         elif move.is_pass:
             next_board.place_bet(self.get_cur_player(), -1)
 
-        return GameState(next_board, self.get_next_player(use_index=True), self, move)
+        # Whose turn is next depends on the resulting phase:
+        #  - choice:  only the challenger flips, so hold the turn on them;
+        #  - betting: skip players who have already passed;
+        #  - placing: rotate to the next seat.
+        if next_board.phase == GamePhase.choice:
+            next_index = self.players.index(next_board.top_bet[0])
+        elif next_board.phase == GamePhase.betting:
+            next_index = self._next_bidding_index(next_board)
+        else:
+            next_index = self.get_next_player(use_index=True)
+        return GameState(next_board, next_index, self, move)
+
+    def _next_bidding_index(self, board):
+        """Index of the next player who has not yet passed (wrapping)."""
+        n = len(self.players)
+        i = (self._cur_player_index + 1) % n
+        for _ in range(n):
+            if self.players[i] not in board.passed:
+                return i
+            i = (i + 1) % n
+        return self._cur_player_index
 
     def is_over(self):
-        if self.last_move is None:
+        # The round can only end on a card-flip (the choice phase).
+        if self.last_move is None or not self.last_move.is_choice:
             return False
-        if self.last_move.is_choice and self.board.all_cards_chosen():
-            print("%s wins!" % self.get_cur_player()) # TODO: replace with win status
+        # Check the skull first: flipping a skull fails the challenge even if it
+        # happens to be the bid-th card flipped.
+        if self.board.last_chosen == Card.skull:
             return True
-        #if the card drawn is black then the game ends
-        if DEBUG_MODE and self.last_move.is_choice:
-            print("Final Move:", self.last_move.choice)
-            print("Final Table:", self.board.get_table()._chart)
-            print("Final Chosen Cards:", self.board.chosen_cards)
-        # TODO : Fix this, the game shouldn't end when you draw a skull... 
-        if self.last_move.is_choice and \
-            ( (self.board.last_chosen == Card.skull ) or \
-            len(self.board.get_table().get_player(self.last_move.choice)) == 0 ): 
+        # Revealing the full bid worth of roses wins the challenge.
+        if self.board.all_cards_chosen():
             return True
         return False
+
+    def challenge_succeeded(self):
+        """True if the finished round was won by the challenger (all roses)."""
+        return self.is_over() and self.board.last_chosen != Card.skull
+
+    def challenger(self):
+        """The player who made the winning bid this round (or None)."""
+        return self.board.top_bet[0]
 
     def is_valid_move(self,move):
         if self.is_over():
@@ -224,10 +246,18 @@ class GameState():
                 self.board._table.get_total_cards() >= len(self.players) and \
                 move.bet <= self.board._table.get_total_cards() )
         if move.choice is not None:
-            return self.board.phase == GamePhase.choice and \
-                self.board.top_bet[0] == self.get_cur_player() and \
-                self.get_cur_player() != move.choice and \
-                self.board._table.get_player_cards(move.choice) > 0      
+            # Only the challenger flips, and only from a stack that has cards.
+            if self.board.phase != GamePhase.choice or \
+                    self.board.top_bet[0] != self.get_cur_player() or \
+                    self.board._table.get_player_cards(move.choice) <= 0:
+                return False
+            # Own-first rule: you must flip all of your own discs before any
+            # opponent's, so while your stack is non-empty the only legal target
+            # is yourself.
+            own_remaining = self.board._table.get_player_cards(self.get_cur_player())
+            if own_remaining > 0:
+                return move.choice == self.get_cur_player()
+            return True
         return False
 
     def legal_moves(self):
@@ -250,5 +280,4 @@ class GameState():
             move = Move(choice=user)
             if self.is_valid_move(move):
                 moves.append(move)
-        print("Possible Moves:", len(moves))
         return moves

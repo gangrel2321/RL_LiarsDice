@@ -1,7 +1,6 @@
 import platform
 import subprocess
 
-import numpy as np
 from dlskull import skulltypes
 
 def print_table(player, board):
