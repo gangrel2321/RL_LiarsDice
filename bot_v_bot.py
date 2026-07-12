@@ -3,7 +3,7 @@ from __future__ import print_function
 from dlskull import agent
 from dlskull import skullboard_slow
 from dlskull import skulltypes
-from dlskull.scoring import compute_round_result
+from dlskull.scoring import compute_game_result
 from dlskull.utils import print_table, print_move, clear_screen
 import time
 
@@ -24,7 +24,7 @@ def main():
         print_table(cur, game.board)
         print_move(cur, bot_move)
         game = game.apply_move(bot_move)
-    print(compute_round_result(game))
+    print(compute_game_result(game))
     
 
 if __name__ == '__main__':

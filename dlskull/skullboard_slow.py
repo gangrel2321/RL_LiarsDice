@@ -1,4 +1,5 @@
 import copy
+import random
 from dlskull.skulltypes import GamePhase
 from dlskull.skulltypes import Card
 
@@ -8,7 +9,7 @@ __all__ = [
     'Move',
 ]
 
-DEBUG_MODE = True
+POINTS_TO_WIN = 2  # successful challenges needed to win the whole game
 
 class IllegalMoveError(Exception):
     pass
@@ -65,16 +66,81 @@ class Chart():
     def __str__(self):
         return str(self._chart)
 
-class Board():  
+class Board():
     def __init__(self, players):
-        self._table = Chart(table=True,players=players)
-        self._hands = Chart(table=False,players=players)
-        self.passed = set()  # players who have dropped out of the current bidding
+        self.players = players
+        # Persistent per-game state: each player owns their discs and a score.
+        self._inventory = {p: [Card.skull, Card.rose, Card.rose, Card.rose]
+                           for p in players}
+        self.points = {p: 0 for p in players}
+        self.eliminated = set()
+        self.winner = None
+        self._start_round(players[0])
+
+    def _start_round(self, starter):
+        """Return every disc to its owner's hand and begin a fresh placing phase."""
+        self._table = Chart(table=True, players=self.players)
+        self._hands = Chart(table=False, default_hand=False, players=self.players)
+        for p in self.players:
+            self._hands._chart[p] = list(self._inventory[p])
+        self._hands.chart_cards = sum(len(v) for v in self._inventory.values())
+        self.passed = set(self.eliminated)  # eliminated players cannot bid
         self.phase = GamePhase.placing
         self._bets = {}
         self.chosen_cards = 0
         self.last_chosen = None
-        self.top_bet = (None,-1)
+        self.top_bet = (None, -1)
+        self.round_starter = starter
+
+    def active_players(self):
+        return [p for p in self.players if p not in self.eliminated]
+
+    def everyone_placed(self):
+        """True once every active player has at least one disc on the table."""
+        return all(self._table.get_player_cards(p) >= 1 for p in self.active_players())
+
+    def round_over(self):
+        """True once the challenger has flipped a skull or met their bid."""
+        if self.last_chosen is None:
+            return False
+        return self.last_chosen == Card.skull or self.all_cards_chosen()
+
+    def resolve_round(self, challenger):
+        """Apply a finished round's outcome, then start the next round or end
+        the game."""
+        if self.last_chosen == Card.skull:
+            # Failure: the challenger loses one disc at random (identity hidden).
+            self._lose_disc(challenger)
+            if not self._inventory[challenger]:
+                self.eliminated.add(challenger)
+            active = self.active_players()
+            if len(active) == 1:                 # last player standing wins
+                self.winner = active[0]
+                return
+            starter = challenger if challenger not in self.eliminated \
+                else self._next_active(challenger)
+            self._start_round(starter)
+        else:
+            # Success: the challenger scores; POINTS_TO_WIN points wins the game.
+            self.points[challenger] += 1
+            if self.points[challenger] >= POINTS_TO_WIN:
+                self.winner = challenger
+                return
+            self._start_round(challenger)
+
+    def _lose_disc(self, player):
+        inv = self._inventory[player]
+        if inv:
+            inv.pop(random.randrange(len(inv)))
+
+    def _next_active(self, player):
+        idx = self.players.index(player)
+        n = len(self.players)
+        for k in range(1, n + 1):
+            cand = self.players[(idx + k) % n]
+            if cand not in self.eliminated:
+                return cand
+        return player
 
     def get_table(self):
         return self._table
@@ -164,12 +230,14 @@ class GameState():
     def get_cur_player(self):
         return self.players[self._cur_player_index]
 
-    # get player after self.get_cur_player()
-    def get_next_player(self,use_index=False): # TODO: replace with linked list? 
-        if self._cur_player_index + 1 < len(self.players):
-            index = self._cur_player_index + 1 
-        else:
-            index = 0
+    # get the next living player after self.get_cur_player()
+    def get_next_player(self, use_index=False):
+        n = len(self.players)
+        index = (self._cur_player_index + 1) % n
+        for _ in range(n):
+            if self.players[index] not in self.board.eliminated:
+                break
+            index = (index + 1) % n
         if use_index:
             return index
         return self.players[index]
@@ -182,14 +250,24 @@ class GameState():
             next_board.place_bet(self.get_cur_player(), move.bet)
         elif move.choice:
             next_board.choose_card(self.get_cur_player(), move.choice)
+            # A flip may end the round: score it, then start the next round or
+            # end the game.
+            if next_board.round_over():
+                next_board.resolve_round(self.get_cur_player())
         elif move.is_pass:
             next_board.place_bet(self.get_cur_player(), -1)
 
         # Whose turn is next depends on the resulting phase:
-        #  - choice:  only the challenger flips, so hold the turn on them;
-        #  - betting: skip players who have already passed;
-        #  - placing: rotate to the next seat.
-        if next_board.phase == GamePhase.choice:
+        #  - game over:  turn is irrelevant;
+        #  - new round:  the round's starter leads (a resolved choice move);
+        #  - choice:     only the challenger flips, so hold the turn on them;
+        #  - betting:    skip players who have already passed;
+        #  - placing:    rotate to the next living seat.
+        if next_board.winner is not None:
+            next_index = self._cur_player_index
+        elif move.choice and next_board.phase == GamePhase.placing:
+            next_index = self.players.index(next_board.round_starter)
+        elif next_board.phase == GamePhase.choice:
             next_index = self.players.index(next_board.top_bet[0])
         elif next_board.phase == GamePhase.betting:
             next_index = self._next_bidding_index(next_board)
@@ -208,25 +286,19 @@ class GameState():
         return self._cur_player_index
 
     def is_over(self):
-        # The round can only end on a card-flip (the choice phase).
-        if self.last_move is None or not self.last_move.is_choice:
-            return False
-        # Check the skull first: flipping a skull fails the challenge even if it
-        # happens to be the bid-th card flipped.
-        if self.board.last_chosen == Card.skull:
-            return True
-        # Revealing the full bid worth of roses wins the challenge.
-        if self.board.all_cards_chosen():
-            return True
-        return False
+        """The game ends when someone reaches POINTS_TO_WIN or is last standing."""
+        return self.board.winner is not None
 
-    def challenge_succeeded(self):
-        """True if the finished round was won by the challenger (all roses)."""
-        return self.is_over() and self.board.last_chosen != Card.skull
+    def winner(self):
+        return self.board.winner
 
-    def challenger(self):
-        """The player who made the winning bid this round (or None)."""
-        return self.board.top_bet[0]
+    def returns(self):
+        """Zero-sum terminal utility per player: winner +1, losers share -1."""
+        winner = self.board.winner
+        if winner is None:
+            return {p: 0.0 for p in self.players}
+        loser_share = -1.0 / (len(self.players) - 1)
+        return {p: (1.0 if p == winner else loser_share) for p in self.players}
 
     def is_valid_move(self,move):
         if self.is_over():
@@ -243,7 +315,7 @@ class GameState():
                 move.bet > self.board.top_bet[1]) or \
                 (self.board.phase == GamePhase.placing and \
                 move.bet > 0 and \
-                self.board._table.get_total_cards() >= len(self.players) and \
+                self.board.everyone_placed() and \
                 move.bet <= self.board._table.get_total_cards() )
         if move.choice is not None:
             # Only the challenger flips, and only from a stack that has cards.

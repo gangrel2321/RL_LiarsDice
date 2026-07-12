@@ -1,20 +1,19 @@
 from collections import namedtuple
 
 
-class RoundResult(namedtuple("RoundResult", "challenger succeeded bid")):
-    """Outcome of a single finished round of Skull."""
+class GameResult(namedtuple("GameResult", "winner points")):
+    """Outcome of a finished game of Skull."""
 
     def __str__(self):
-        outcome = "won" if self.succeeded else "lost"
-        return "%s %s the challenge (bid %d)" % (self.challenger, outcome, self.bid)
+        scores = ", ".join("%s:%d" % (p, s) for p, s in self.points.items())
+        return "%s wins the game (points -> %s)" % (self.winner, scores)
 
 
-def compute_round_result(game_state):
-    """Summarise a finished round; returns None if it is not over yet."""
+def compute_game_result(game_state):
+    """Summarise a finished game; returns None if it is not over yet."""
     if not game_state.is_over():
         return None
-    return RoundResult(
-        challenger=game_state.challenger(),
-        succeeded=game_state.challenge_succeeded(),
-        bid=game_state.board.top_bet[1],
+    return GameResult(
+        winner=game_state.board.winner,
+        points=dict(game_state.board.points),
     )

@@ -1,0 +1,26 @@
+[project]
+name = "rl-liarsdice"
+version = "0.1.0"
+description = "Reinforcement learning (NFSP) for the card game Skull / Skull & Roses"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.2,<2.5",
+]
+
+[tool.uv]
+# Deps only — the local dlskull package is imported from the repo root, not
+# built/installed, so uv shouldn't try to package this project.
+package = false
+
+# CUDA 12.1 build of torch. The GPU here is a GTX 1070 Ti (Pascal, sm_61);
+# cu121 wheels for torch <2.5 still ship Pascal kernels, and driver 535
+# supports the CUDA 12.1 runtime. Switch this URL to .../whl/cpu for a
+# CPU-only install.
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu121" }
