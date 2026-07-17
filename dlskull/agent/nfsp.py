@@ -23,7 +23,6 @@ action-mask interface from ``dlskull.encoder``.
 """
 
 import random
-from collections import deque
 
 import numpy as np
 import torch
@@ -49,50 +48,72 @@ def _mlp(in_dim, hidden, out_dim):
 
 
 class ReservoirBuffer:
-    """Uniform reservoir sample of (obs, action) best-response pairs (M_SL)."""
+    """Uniform reservoir sample of (obs, action) best-response pairs (M_SL).
 
-    def __init__(self, capacity):
+    Backed by preallocated arrays so a minibatch is a single fancy-index copy
+    (no per-batch list-to-array conversion).
+    """
+
+    def __init__(self, capacity, obs_dim):
         self.capacity = capacity
-        self.data = []
+        self.obs = np.zeros((capacity, obs_dim), dtype=np.float32)
+        self.action = np.zeros(capacity, dtype=np.int64)
+        self.size = 0
         self.n_seen = 0
 
     def add(self, obs, action):
         self.n_seen += 1
-        if len(self.data) < self.capacity:
-            self.data.append((obs, action))
+        if self.size < self.capacity:
+            i = self.size
+            self.size += 1
         else:
             j = random.randint(0, self.n_seen - 1)  # keep each seen item w.p. cap/n
-            if j < self.capacity:
-                self.data[j] = (obs, action)
+            if j >= self.capacity:
+                return
+            i = j
+        self.obs[i] = obs
+        self.action[i] = action
 
     def sample(self, batch_size):
-        batch = random.sample(self.data, batch_size)
-        obs = np.asarray([b[0] for b in batch], dtype=np.float32)
-        act = np.asarray([b[1] for b in batch], dtype=np.int64)
-        return obs, act
+        idx = np.random.randint(0, self.size, size=batch_size)  # with replacement
+        return self.obs[idx], self.action[idx]
 
     def __len__(self):
-        return len(self.data)
+        return self.size
 
 
 class ReplayBuffer:
-    """Circular replay of DQN transitions (M_RL)."""
+    """Circular replay of DQN transitions (M_RL), backed by preallocated arrays."""
 
-    def __init__(self, capacity):
-        self.buf = deque(maxlen=capacity)
+    def __init__(self, capacity, obs_dim, n_actions):
+        self.capacity = capacity
+        self.obs = np.zeros((capacity, obs_dim), dtype=np.float32)
+        self.next_obs = np.zeros((capacity, obs_dim), dtype=np.float32)
+        self.next_mask = np.zeros((capacity, n_actions), dtype=np.float32)
+        self.action = np.zeros(capacity, dtype=np.int64)
+        self.reward = np.zeros(capacity, dtype=np.float32)
+        self.done = np.zeros(capacity, dtype=np.float32)
+        self.pos = 0
+        self.size = 0
 
     def add(self, obs, action, reward, next_obs, next_mask, done):
-        self.buf.append((obs, action, reward, next_obs, next_mask, done))
+        i = self.pos
+        self.obs[i] = obs
+        self.action[i] = action
+        self.reward[i] = reward
+        self.next_obs[i] = next_obs
+        self.next_mask[i] = next_mask
+        self.done[i] = done
+        self.pos = (i + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
 
     def sample(self, batch_size):
-        batch = random.sample(self.buf, batch_size)
-        obs, act, rew, nobs, nmask, done = zip(*batch)
-        return (np.asarray(obs, np.float32), np.asarray(act, np.int64),
-                np.asarray(rew, np.float32), np.asarray(nobs, np.float32),
-                np.asarray(nmask, np.float32), np.asarray(done, np.float32))
+        idx = np.random.randint(0, self.size, size=batch_size)  # with replacement
+        return (self.obs[idx], self.action[idx], self.reward[idx],
+                self.next_obs[idx], self.next_mask[idx], self.done[idx])
 
     def __len__(self):
-        return len(self.buf)
+        return self.size
 
 
 class NFSP(Agent):
@@ -123,8 +144,8 @@ class NFSP(Agent):
         self.rl_opt = torch.optim.Adam(self.q_net.parameters(), lr=rl_lr)
         self.sl_opt = torch.optim.Adam(self.avg_net.parameters(), lr=sl_lr)
 
-        self.rl_buf = ReplayBuffer(rl_capacity)
-        self.sl_buf = ReservoirBuffer(sl_capacity)
+        self.rl_buf = ReplayBuffer(rl_capacity, obs_dim, n_actions)
+        self.sl_buf = ReservoirBuffer(sl_capacity, obs_dim)
 
         self.step_count = 0
         self.learn_steps = 0
@@ -233,7 +254,7 @@ class NFSP(Agent):
         }, path)
 
     def load(self, path):
-        ckpt = torch.load(path, map_location=self.device)
+        ckpt = torch.load(path, map_location=self.device, weights_only=True)
         self.q_net.load_state_dict(ckpt["q_net"])
         self.target_net.load_state_dict(ckpt["q_net"])
         self.avg_net.load_state_dict(ckpt["avg_net"])
